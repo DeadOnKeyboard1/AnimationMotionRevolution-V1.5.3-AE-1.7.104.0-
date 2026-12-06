@@ -2,6 +2,13 @@
 
 #include "Motion.h"
 
+template <typename T>
+std::span<const T> AnnotationRange(const T* data, std::int32_t count, std::int32_t capacity) noexcept
+{
+	if (!data || count <= 0 || count > capacity) return {};
+	return { data, static_cast<std::size_t>(count) };
+}
+
 class AnimMotionData
 {
 public:
@@ -28,22 +35,12 @@ public:
 
 	void SortListsByTime()
 	{
-		if (!translationList.empty())
-		{
-			std::sort(translationList.begin(), translationList.end(),
-				[](const Translation& a_lhs, const Translation& a_rhs) -> bool
-				{
-					return a_lhs.time < a_rhs.time;
-				});
+		const auto byTime = [](const auto& lhs, const auto& rhs) noexcept { return lhs.time < rhs.time; };
+		if (!std::is_sorted(translationList.begin(), translationList.end(), byTime)) {
+			std::stable_sort(translationList.begin(), translationList.end(), byTime);
 		}
-
-		if (!rotationList.empty())
-		{
-			std::sort(rotationList.begin(), rotationList.end(),
-				[](const Rotation& a_lhs, const Rotation& a_rhs) -> bool
-				{
-					return a_lhs.time < a_rhs.time;
-				});
+		if (!std::is_sorted(rotationList.begin(), rotationList.end(), byTime)) {
+			std::stable_sort(rotationList.begin(), rotationList.end(), byTime);
 		}
 	}
 

@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if (!$VcpkgRoot -or !(Test-Path "$VcpkgRoot/scripts/buildsystems/vcpkg.cmake")) {
     throw 'Set VCPKG_ROOT or pass -VcpkgRoot to your bootstrapped vcpkg checkout.'
 }
-$env:VCPKG_ROOT = (Resolve-Path $VcpkgRoot).Path
+$selectedVcpkgRoot = (Resolve-Path -LiteralPath $VcpkgRoot).Path
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Install Visual Studio C++ desktop build tools and a Windows SDK.' }
@@ -15,6 +15,7 @@ foreach ($line in $lines) {
     $index = $line.IndexOf('=')
     if ($index -gt 0) { [Environment]::SetEnvironmentVariable($line.Substring(0,$index),$line.Substring($index+1),'Process') }
 }
+$env:VCPKG_ROOT = $selectedVcpkgRoot
 if (!(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
     $ninjaDir = Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
     if (Test-Path (Join-Path $ninjaDir 'ninja.exe')) {

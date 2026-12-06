@@ -2,13 +2,15 @@
 #include "Settings.h"
 
 #include "utils/Logger.h"
+#include "utils/RuntimeStorefront.h"
 #include "MotionDiagnostics.h"
 
+#include <REX/W32/KERNEL32.h>
 #include <ShlObj.h>
 
 namespace SKSE::log
 {
-	std::optional<std::filesystem::path> amr_log_directory()
+	std::optional<std::filesystem::path> amr_log_directory(std::uint16_t a_runtimeSubType)
 	{
 		PWSTR buffer{ nullptr };
 		const auto result = SHGetKnownFolderPath(FOLDERID_Documents, KF_FLAG_DEFAULT, nullptr, std::addressof(buffer));
@@ -19,8 +21,19 @@ namespace SKSE::log
 
 		std::filesystem::path path = knownPath.get();
 		path /= "My Games";
-		const auto gameDirectory = std::filesystem::path(REL::Module::get().filePath().data()).parent_path();
-		path /= std::filesystem::exists(gameDirectory / "steam_api64.dll") ? "Skyrim Special Edition" : "Skyrim Special Edition GOG";
+		const auto rawModulePath = REL::Module::get().filePath();
+		const auto gameDirectory = !rawModulePath.empty() ? std::filesystem::path(rawModulePath.data()).parent_path() : std::filesystem::path{};
+		std::error_code ec{};
+		const amr::runtime::StorefrontProbe probe{
+			.skseRuntimeSubType = a_runtimeSubType,
+			.steamLoaded = REX::W32::GetModuleHandleW(L"steam_api64.dll") != nullptr,
+			.gogLoaded = REX::W32::GetModuleHandleW(L"Galaxy64.dll") != nullptr,
+			.epicLoaded = REX::W32::GetModuleHandleW(L"eossdk-win64-shipping.dll") != nullptr,
+			.steamFileExists = !gameDirectory.empty() && std::filesystem::exists(gameDirectory / "steam_api64.dll", ec),
+			.gogFileExists = !gameDirectory.empty() && std::filesystem::exists(gameDirectory / "Galaxy64.dll", ec),
+			.epicFileExists = !gameDirectory.empty() && std::filesystem::exists(gameDirectory / "eossdk-win64-shipping.dll", ec),
+		};
+		path /= amr::runtime::ResolveDocumentsFolderName(probe);
 		path /= "SKSE";
 
 		return path;
@@ -32,14 +45,18 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	try {
 		const SKSE::PluginDeclaration* plugin = SKSE::PluginDeclaration::GetSingleton();
 		if (!a_skse || !plugin) return false;
-		if (REL::Module::get().version() != a_skse->RuntimeVersion()) {
+
+		const auto skseRuntimeVersion = a_skse->RuntimeVersion();
+		if (REL::Module::get().version() != skseRuntimeVersion) {
 			logger::critical("Selected process image version does not match the SKSE game runtime; no native bindings resolved");
+			logger::flush();
 			return false;
 		}
 
-		if (!logger::init(plugin->GetName()))
+		if (!logger::init(plugin->GetName(), skseRuntimeVersion[3]))
 		{
-			return false;
+			try { logger::warn("Could not open the AMR log file; continuing with the default logger"); }
+			catch (...) { /* File logging is optional. */ }
 		}
 
 		logger::info("Loading {} {}...", plugin->GetName(), plugin->GetVersion().string("."));
@@ -68,13 +85,11 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		logger::info("Calling hooks::Install...");
 		logger::flush();
 		return hooks::Install(*context);
-	} catch (const std::exception& e) {
-		logger::critical("Exception occurred during SKSEPluginLoad: {}", e.what());
-		logger::flush();
-		return false;
 	} catch (...) {
-		logger::critical("Unknown exception occurred during SKSEPluginLoad");
-		logger::flush();
+		try {
+			logger::critical("Exception occurred during SKSEPluginLoad; AMR initialization was stopped");
+			logger::flush();
+		} catch (...) { /* A logging failure must never escape the SKSE entry point. */ }
 		return false;
 	}
 }

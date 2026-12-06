@@ -2,9 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 if(POLICY CMP0141)
 	cmake_policy(SET CMP0141 NEW)
 endif()
-if(AMR_PHASE1_BUILD)
-	set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
-endif()
+set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 
 ########################################################################################################################
 ## Define project
@@ -12,7 +10,7 @@ endif()
 
 project(
 	AnimationMotionRevolution
-	VERSION 1.5.4.5
+	VERSION 1.5.5.2
 	LANGUAGES C CXX
 )
 
@@ -23,37 +21,27 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(AMR_PHASE1_BUILD "Use cached workspace dependencies and build regression tests" OFF)
-option(AMR_MOTION_DIAGNOSTICS "Bounded motion tracing for a private diagnostic build" OFF)
-if(AMR_PHASE1_BUILD)
-	list(PREPEND CMAKE_PREFIX_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/vcpkg-installed/x64-windows-static-md")
-	set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
-	if(MSVC AND DEFINED ENV{USERPROFILE})
-		file(TO_CMAKE_PATH "$ENV{USERPROFILE}" privacy_prefix)
-		add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/experimental:deterministic>"
-			"$<$<COMPILE_LANGUAGE:C,CXX>:/pathmap:${privacy_prefix}=$<ANGLE-R>DoK<>")
-	endif()
+option(AMR_BUILD_TESTS "Build the offline AMR regression tests" OFF)
+option(AMR_MOTION_DIAGNOSTICS "Build optional bounded motion tracing" OFF)
+
+if(MSVC)
+    foreach(prefix IN ITEMS "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}" "$ENV{USERPROFILE}" "$ENV{VCPKG_ROOT}")
+        if(prefix)
+            file(TO_CMAKE_PATH "${prefix}" prefix)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/pathmap:${prefix}=$<ANGLE-R>DoK<>")
+        endif()
+    endforeach()
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/experimental:deterministic>")
 endif()
 
-set(AMR_HDE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/minhook-v1.3.4/src/hde" CACHE PATH "Cached HDE64 instruction decoder")
-if(EXISTS "${AMR_HDE_ROOT}/hde64.c")
-	set(AMR_HDE_DIR "${AMR_HDE_ROOT}")
-	if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/minhook-v1.3.4/CMakeLists.txt")
-		set(FETCHCONTENT_SOURCE_DIR_HDE64 "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/minhook-v1.3.4" CACHE PATH "Cached decoder")
-		set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
-	endif()
-else()
-	include(FetchContent)
-	FetchContent_Declare(
-		hde64
-		GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
-		GIT_TAG v1.3.4
-		GIT_SHALLOW TRUE
-		SOURCE_SUBDIR src/hde
-	)
-	FetchContent_MakeAvailable(hde64)
-	set(AMR_HDE_DIR "${hde64_SOURCE_DIR}/src/hde")
-endif()
+include(FetchContent)
+FetchContent_Declare(hde64
+    GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
+    GIT_TAG c3fcafdc10146beb5919319d0683e44e3c30d537
+    SOURCE_SUBDIR src/hde
+)
+FetchContent_MakeAvailable(hde64)
+set(AMR_HDE_DIR "${hde64_SOURCE_DIR}/src/hde")
 add_library(amr_instruction_decoder STATIC "${AMR_HDE_DIR}/hde64.c")
 target_include_directories(amr_instruction_decoder PUBLIC "${AMR_HDE_DIR}")
 
@@ -64,40 +52,29 @@ configure_file(
 )
 
 set(headers
-	include/RE/H/hkaAnimatedReferenceFrame.h
-	include/RE/H/hkaAnimation.h
-	include/RE/H/hkaAnimationBinding.h
-	include/RE/H/hkaAnimationControl.h
-	include/RE/H/hkaAnnotationTrack.h
-	include/RE/H/hkaDefaultAnimationControl.h
-	include/RE/H/hkaSplineCompressedAnimation.h
-	include/RE/H/hkbBehaviorGraph.h
-	include/RE/H/hkbContext.h
-	include/RE/H/hkbClipGenerator.h
-	include/RE/H/hkbGenerator.h
-	include/RE/H/hkbNode.h
-	include/RE/H/hkbStateMachine.h
-	include/RE/H/hkClass.h
-	include/RE/H/hkQsTransform.h
-	include/RE/M/MotionDataContainer.h
+	include/utils/CallPatchRollback.h
+	include/utils/HookValidation.h
 	include/utils/Trampoline.h
-	include/utils/INISettingCollection.h
 	include/utils/half.h
 	include/utils/Logger.h
-	include/utils/Setting.h
+	include/utils/RuntimeStorefront.h
 	include/AnimMotionHandler.h
+	include/CharacterClipAnimMotionMap.h
 	include/Hooks.h
 	include/Motion.h
+	include/MotionDiagnostics.h
 	include/pch.h
+	include/RuntimeLayout.h
 	include/Settings.h
+	include/VerticalMotion.h
 )
 
 set(sources
-	source/utils/INISettingCollection.cpp
 	source/Hooks.cpp
 	source/main.cpp
 	source/pch.cpp
 	source/Settings.cpp
+	source/VerticalMotion.cpp
 )
 
 source_group(
@@ -107,16 +84,6 @@ source_group(
 		${headers}
 		${sources}
 )
-
-# MSVC searches quoted includes through the including-header ancestry before -I.
-# Keep the historical RE/REL definitions intact, but out of the active header root.
-file(GLOB_RECURSE amr_private_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h")
-foreach(header IN LISTS amr_private_headers)
-	file(RELATIVE_PATH relative_header "${CMAKE_CURRENT_SOURCE_DIR}/include" "${header}")
-	if(NOT relative_header MATCHES "^(RE|REL)/")
-		configure_file("${header}" "${CMAKE_CURRENT_BINARY_DIR}/private-include/${relative_header}" COPYONLY)
-	endif()
-endforeach()
 
 ########################################################################################################################
 ## Configure target DLL
@@ -130,33 +97,32 @@ set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(SKSE_SUPPORT_XBYAK ON CACHE BOOL "" FORCE)
 set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "" FORCE)
 set(COMMONLIB_PREBUILT OFF CACHE BOOL "" FORCE)
+set(AMR_COMMONLIB_VERSION "19.0.0")
+set(AMR_COMMONLIB_REVISION "645723cf22c207e648db86b7170429eada48bad6")
 set(AMR_COMMONLIB_ROOT "$ENV{SKSE_COMMONLIB_SOURCE_ROOT}" CACHE PATH "Pinned CommonLibSSE-NG source")
-if(NOT AMR_COMMONLIB_ROOT AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/CommonLibSSE-NG-v12.1.0/CMakeLists.txt")
-	set(AMR_COMMONLIB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain/CommonLibSSE-NG-v12.1.0")
-endif()
-if(AMR_COMMONLIB_ROOT AND EXISTS "${AMR_COMMONLIB_ROOT}/CMakeLists.txt")
-	find_package(Git REQUIRED)
-	execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD WORKING_DIRECTORY "${AMR_COMMONLIB_ROOT}"
-		OUTPUT_VARIABLE amr_commonlib_commit OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-	if(NOT amr_commonlib_commit STREQUAL "8ffc2b74af015f837de53cc02b0cb470a15678e4")
-		message(FATAL_ERROR "AMR requires the qualified CommonLibSSE-NG v12.1.0 revision")
-	endif()
-else()
+find_package(Git REQUIRED)
+if(NOT AMR_COMMONLIB_ROOT)
 	set(AMR_COMMONLIB_ROOT "${CMAKE_CURRENT_BINARY_DIR}/_deps/commonlibsse-ng-src")
 	if(NOT EXISTS "${AMR_COMMONLIB_ROOT}/CMakeLists.txt")
-		find_package(Git REQUIRED)
 		file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/_deps")
 		execute_process(
-			COMMAND "${GIT_EXECUTABLE}" clone --filter=blob:none --no-checkout https://github.com/alandtse/CommonLibSSE-NG.git "${AMR_COMMONLIB_ROOT}"
-			COMMAND_ERROR_IS_FATAL ANY
-		)
-		execute_process(
-			COMMAND "${GIT_EXECUTABLE}" -C "${AMR_COMMONLIB_ROOT}" checkout 8ffc2b74af015f837de53cc02b0cb470a15678e4
+			COMMAND "${GIT_EXECUTABLE}" clone --filter=blob:none --single-branch --branch "v${AMR_COMMONLIB_VERSION}"
+				https://github.com/alandtse/CommonLibSSE-NG.git "${AMR_COMMONLIB_ROOT}"
 			COMMAND_ERROR_IS_FATAL ANY
 		)
 	endif()
 endif()
+execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD WORKING_DIRECTORY "${AMR_COMMONLIB_ROOT}"
+	OUTPUT_VARIABLE amr_commonlib_commit OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(NOT amr_commonlib_commit STREQUAL AMR_COMMONLIB_REVISION)
+	message(FATAL_ERROR "AMR requires CommonLibSSE-NG v${AMR_COMMONLIB_VERSION} at ${AMR_COMMONLIB_REVISION}")
+endif()
 find_package(xbyak CONFIG REQUIRED)
+find_package(spdlog 1.16 CONFIG REQUIRED)
+get_target_property(amr_spdlog_options spdlog::spdlog INTERFACE_COMPILE_DEFINITIONS)
+if(NOT "SPDLOG_WCHAR_TO_UTF8_SUPPORT" IN_LIST amr_spdlog_options)
+	message(FATAL_ERROR "AMR requires spdlog with the wchar feature for CommonLibSSE-NG's REX logger")
+endif()
 # Keep the established loaded-module override/name behavior, adding NG's main-module fallback.
 file(READ "${AMR_COMMONLIB_ROOT}/include/REL/Module.h" amr_module_header)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ModuleDiscovery.inl" amr_module_discovery)
@@ -171,7 +137,6 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/commonlib-overlay/REL/Module.
 add_subdirectory("${AMR_COMMONLIB_ROOT}" CommonLibSSE)
 target_link_libraries(CommonLibSSE PUBLIC xbyak::xbyak)
 target_include_directories(CommonLibSSE BEFORE PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/commonlib-overlay>")
-find_package(spdlog REQUIRED CONFIG)
 
 configure_file(cmake/PluginMetadata.cpp.in "${CMAKE_CURRENT_BINARY_DIR}/__${PROJECT_NAME}Plugin.cpp" @ONLY)
 add_library(${PROJECT_NAME} SHARED ${headers} ${sources}
@@ -183,14 +148,14 @@ target_include_directories(
 	BEFORE PRIVATE
 		"${CMAKE_CURRENT_BINARY_DIR}/commonlib-overlay"
 		"${AMR_COMMONLIB_ROOT}/include"
-		"${CMAKE_CURRENT_BINARY_DIR}/private-include"
+		"${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
 target_link_libraries(
 	${PROJECT_NAME}
 	PRIVATE
 		CommonLibSSE::CommonLibSSE
-		spdlog::spdlog_header_only
+		spdlog::spdlog
 		amr_instruction_decoder
 )
 target_compile_definitions(${PROJECT_NAME} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
@@ -200,16 +165,18 @@ endif()
 target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive- /Zc:preprocessor /EHsc /utf-8)
 target_link_options(${PROJECT_NAME} PRIVATE /DEBUG:FULL /INCREMENTAL:NO /PDBALTPATH:%_PDB%)
 
-if(AMR_PHASE1_BUILD)
+if(AMR_BUILD_TESTS)
 	enable_testing()
-	add_executable(amr_regression_tests tests/Regression.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+	add_executable(amr_regression_tests tests/Regression.cpp source/Settings.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 	target_include_directories(amr_regression_tests BEFORE PRIVATE
 		"${CMAKE_CURRENT_BINARY_DIR}/commonlib-overlay" "${AMR_COMMONLIB_ROOT}/include"
-		"${CMAKE_CURRENT_BINARY_DIR}/private-include")
+		"${CMAKE_CURRENT_SOURCE_DIR}/include")
 	target_compile_definitions(amr_regression_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 	target_compile_options(amr_regression_tests PRIVATE /permissive- /Zc:preprocessor /EHsc /utf-8)
-	target_link_libraries(amr_regression_tests PRIVATE CommonLibSSE::CommonLibSSE amr_instruction_decoder spdlog::spdlog_header_only)
+	target_link_libraries(amr_regression_tests PRIVATE CommonLibSSE::CommonLibSSE amr_instruction_decoder spdlog::spdlog)
 	add_test(NAME amr_regressions COMMAND amr_regression_tests)
+	file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ini-fixtures")
+	add_test(NAME amr_ini_regressions COMMAND amr_regression_tests --ini-fixtures "${CMAKE_CURRENT_BINARY_DIR}/ini-fixtures")
 	add_library(amr_module_stub SHARED tests/ModuleStub.cpp "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 endif()
 
@@ -225,7 +192,7 @@ endif()
 target_precompile_headers(
 	${PROJECT_NAME}
 	PRIVATE
-		"${CMAKE_CURRENT_BINARY_DIR}/private-include/pch.h"
+		"${CMAKE_CURRENT_SOURCE_DIR}/include/pch.h"
 )
 
 ########################################################################################################################

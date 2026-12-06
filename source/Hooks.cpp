@@ -6,12 +6,31 @@
 #include "utils/Logger.h"
 #include "MotionDiagnostics.h"
 
+#include <cmath>
+#include <optional>
+
 namespace hooks
 {
+	namespace
+	{
+		std::string_view ClipName(const char* text) noexcept
+		{
+			return text ? std::string_view(text) : std::string_view{};
+		}
+
+		template <class... Args>
+		void WarnMotion(spdlog::format_string_t<Args...> message, Args&&... args) noexcept
+		{
+			try { logger::warn<Args...>{message, std::forward<Args>(args)...}; }
+			catch (...) { /* A logging failure must never interrupt the animation. */ }
+		}
+	}
+
 	// Called when animations are activated by clip generators
 	std::uint32_t hkbClipGenerator::ComputeStartTime_Hook(const RE::hkbClipGenerator* a_this, const RE::hkbContext* a_hkbContext)
 	{
 		if (!a_this) return ComputeStartTime(a_this);
+		const auto clipName = ClipName(a_this->name.c_str());
 #ifdef AMR_MOTION_DIAGNOSTICS
 		amr::diagnostics::Trace trace{amr::diagnostics::Trace::Kind::activation};
 		trace.SetClip(a_this->name.c_str());
@@ -19,9 +38,6 @@ namespace hooks
 		trace.graph = a_hkbContext ? a_hkbContext->character : nullptr;
 #endif
 		auto characterClipAnimMotionMap = CharacterClipAnimMotionMap::GetSingleton();
-
-		RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
-
 		const RE::hkaAnimation* boundAnimation = GetBoundAnimation(a_this);
 #ifdef AMR_MOTION_DIAGNOSTICS
 		if (trace.capturing) {
@@ -33,101 +49,86 @@ namespace hooks
 		if (boundAnimation)
 		{
 			const RE::hkbCharacter* hkbCharacter = a_hkbContext ? a_hkbContext->character : nullptr;
+			const auto& trackArray = boundAnimation->annotationTracks;
+			const auto tracks = AnnotationRange(trackArray.data(), trackArray.size(), trackArray.capacity());
 
-			if (hkbCharacter)
+			if (hkbCharacter && !clipName.empty() && (!tracks.empty() || characterClipAnimMotionMap->HasDeactivationWork()))
 			{
-				AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
-
-				// Animation activation is multithreaded, therefore I need to keep track of the number of times
-				// they are activated
-				if (animMotionData && animMotionData->animation == boundAnimation)
+				CharacterClipAnimMotionMap::Activation activation(*characterClipAnimMotionMap, hkbCharacter, a_this, clipName, boundAnimation);
+				if (activation.NeedsParsing())
 				{
-					if (!animMotionData->Activate()) {
-						characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
-					}
-				}
-				else
-				{
-					if (animMotionData) {
-						characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
-						animMotionData = nullptr;
-					}
-					Translation* translation = nullptr;
-					Rotation* rotation = nullptr;
-					bool cacheUnavailable = false;
+					// Parse, sort and log warnings outside the shared spinlock.
+					AnimMotionData parsed;
+					parsed.animation = boundAnimation;
+					bool parsedAny = false;
+					std::optional<float> mismatchedTranslationEnd;
+					std::optional<float> mismatchedRotationEnd;
 
 					try {
-					for (const RE::hkaAnnotationTrack& annotationTrack : boundAnimation->annotationTracks)
-					{
-						for (const RE::hkaAnnotationTrack::Annotation& annotation : annotationTrack.annotations)
+						for (const auto& annotationTrack : tracks)
 						{
-#ifdef AMR_MOTION_DIAGNOSTICS
-							if (trace.capturing) ++trace.annotations;
-#endif
-							auto dataParsed = ParseAnnotation(annotation);
-
-							translation = std::get_if<Translation>(&dataParsed);
-
-							if (translation)
+							const auto& annotations = annotationTrack.annotations;
+							for (const auto& annotation : AnnotationRange(annotations.data(), annotations.size(), annotations.capacity()))
 							{
-								if (animMotionData && animMotionData->animation == boundAnimation)
+#ifdef AMR_MOTION_DIAGNOSTICS
+								if (trace.capturing) ++trace.annotations;
+#endif
+								auto dataParsed = ParseAnnotation(annotation);
+
+								if (const auto* translation = std::get_if<Translation>(&dataParsed))
 								{
-									animMotionData->Add(translation);
+									parsed.Add(translation);
+									parsedAny = true;
 								}
-								else
+								else if (const auto* rotation = std::get_if<Rotation>(&dataParsed))
 								{
-									animMotionData = characterClipAnimMotionMap->Add(hkbCharacter, a_this->name, boundAnimation, translation);
-									if (!animMotionData) { cacheUnavailable = true; break; }
+									parsed.Add(rotation);
+									parsedAny = true;
 								}
 							}
-							else
-							{
-								rotation = std::get_if<Rotation>(&dataParsed);
 
-								if (rotation)
+							if (parsedAny)
+							{
+								parsed.SortListsByTime();
+
+								if (!parsed.translationList.empty() && parsed.translationList.back().time != boundAnimation->duration)
 								{
-									if (animMotionData && animMotionData->animation == boundAnimation)
-									{
-										animMotionData->Add(rotation);
-									}
-									else
-									{
-										animMotionData = characterClipAnimMotionMap->Add(hkbCharacter, a_this->name, boundAnimation, rotation);
-										if (!animMotionData) { cacheUnavailable = true; break; }
-									}
+									mismatchedTranslationEnd = parsed.translationList.back().time;
 								}
+								if (!parsed.rotationList.empty() && parsed.rotationList.back().time != boundAnimation->duration)
+								{
+									mismatchedRotationEnd = parsed.rotationList.back().time;
+								}
+
+								// Support only for annotations in the same track, quit the loop when found
+								break;
 							}
 						}
+					} catch (const std::bad_alloc&) {
+						WarnMotion("Custom motion allocation failed; retaining native motion");
+						return ComputeStartTime(a_this);
+					} catch (const std::length_error&) {
+						WarnMotion("Custom motion list exceeded its size limit; retaining native motion");
+						return ComputeStartTime(a_this);
+					}
 
-						if (cacheUnavailable) break;
-						if (animMotionData)
-						{
-							animMotionData->SortListsByTime();
-
-							if (!animMotionData->translationList.empty() && animMotionData->translationList.back().time != boundAnimation->duration)
-							{
-								logger::warn("Animation={} of hkbCharacter=0x{:08x} ends at {}, while custom translation ends at {}",
-									a_this->animationName.c_str() ? a_this->animationName.c_str() : "<unnamed>", reinterpret_cast<std::uint64_t>(hkbCharacter),
-									boundAnimation->duration, animMotionData->translationList.back().time);
-							}
-
-							if (!animMotionData->rotationList.empty() && animMotionData->rotationList.back().time != boundAnimation->duration)
-							{
-								logger::warn("Animation={} of hkbCharacter=0x{:08x} ends at {}, while custom rotation ends at {}",
-									a_this->animationName.c_str() ? a_this->animationName.c_str() : "<unnamed>", reinterpret_cast<std::uint64_t>(hkbCharacter),
-									boundAnimation->duration, animMotionData->rotationList.back().time);
-							}
-
-							// Support only for annotations in the same track, quit the loop when found
-							break;
+					if (mismatchedTranslationEnd || mismatchedRotationEnd) {
+						const auto animation = amr::diagnostics::Label(ClipName(a_this->animationName.c_str()));
+						if (mismatchedTranslationEnd) {
+							WarnMotion("Animation={} ends at {}, while custom translation ends at {}",
+								animation.data(), boundAnimation->duration, *mismatchedTranslationEnd);
+						}
+						if (mismatchedRotationEnd) {
+							WarnMotion("Animation={} ends at {}, while custom rotation ends at {}",
+								animation.data(), boundAnimation->duration, *mismatchedRotationEnd);
 						}
 					}
-					} catch (const std::bad_alloc&) {
-						characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
-						logger::warn("Custom motion allocation failed; retaining native motion");
-					} catch (const std::length_error&) {
-						characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
-						logger::warn("Custom motion list exceeded its size limit; retaining native motion");
+
+					if (parsedAny)
+					{
+						if (activation.Commit(std::move(parsed)) == CharacterClipAnimMotionMap::CommitResult::allocationFailure) {
+							WarnMotion("Could not cache motion for an animation; retaining its native motion");
+						}
 					}
 				}
 			}
@@ -135,7 +136,8 @@ namespace hooks
 
 #ifdef AMR_MOTION_DIAGNOSTICS
 		if (trace.enabled) {
-			if (const auto data = characterClipAnimMotionMap->Get(trace.graph, a_this->name)) {
+			RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
+			if (const auto data = characterClipAnimMotionMap->Get(trace.graph, clipName)) {
 				trace.cacheHit = true;
 				trace.translations = data->translationList.size();
 				trace.rotations = data->rotationList.size();
@@ -156,17 +158,19 @@ namespace hooks
 		trace.graph = a_hkbContext ? a_hkbContext->character : nullptr;
 #endif
 		auto characterClipAnimMotionMap = CharacterClipAnimMotionMap::GetSingleton();
-		RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
 
-		const RE::hkaAnimation* boundAnimation = GetBoundAnimation(a_this);
-
-		if (boundAnimation)
+		if (characterClipAnimMotionMap->HasDeactivationWork())
 		{
 			const RE::hkbCharacter* hkbCharacter = a_hkbContext ? a_hkbContext->character : nullptr;
 
 			if (hkbCharacter)
 			{
-				AnimMotionData* animMotionData = characterClipAnimMotionMap->Get(hkbCharacter, a_this->name);
+				const auto* boundAnimation = GetBoundAnimation(a_this);
+				const auto clipName = ClipName(a_this->name.c_str());
+				RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
+				const bool cancelled = characterClipAnimMotionMap->CancelPending(hkbCharacter, a_this, boundAnimation);
+				AnimMotionData* animMotionData = !cancelled && boundAnimation ?
+					characterClipAnimMotionMap->Get(hkbCharacter, clipName) : nullptr;
 
 				// Animation deactivation is also multithreaded, so keep track of the number of
 				// activated times left
@@ -183,7 +187,7 @@ namespace hooks
 #endif
 					if (animMotionData->Deactivate())
 					{
-						characterClipAnimMotionMap->Remove(hkbCharacter, a_this->name);
+						characterClipAnimMotionMap->Remove(hkbCharacter, clipName);
 					}
 				}
 			}
@@ -192,176 +196,111 @@ namespace hooks
 		ResetIgnoreStartTime(a_this);
 	}
 
-	void MotionDataContainer::ProcessTranslationData_Hook(RE::MotionDataContainer* a_this, float a_motionTime,
-														  RE::NiPoint3& a_translation, const RE::BSFixedString* a_clipName,
-														  RE::Character* a_character)
+	void MotionDataContainer::ProcessTranslationData_Hook(RE::MotionDataContainer* a_this, float a_motionTime, RE::NiPoint3& a_translation,
+		const RE::BSFixedString* a_clipName, RE::Character* a_character, const RE::NiPoint3* a_previousTranslation, float a_weight)
 	{
 #ifdef AMR_MOTION_DIAGNOSTICS
 		amr::diagnostics::Trace trace{amr::diagnostics::Trace::Kind::translation};
 		trace.SetClip(a_clipName ? a_clipName->c_str() : nullptr);
 		trace.time = a_motionTime;
 #endif
-		auto characterClipAnimMotionMap = CharacterClipAnimMotionMap::GetSingleton();
-		RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
-
-		RE::hkbCharacter* hkbCharacter = GethkbCharacter(a_character);
-
-		AnimMotionData* animMotionData = a_clipName ? characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName) : nullptr;
-
-		std::vector<Translation>* customTranslationList = animMotionData ? &animMotionData->translationList : nullptr;
-
-		bool hasCustomMotionList = customTranslationList && !customTranslationList->empty();
+		const RE::NiPoint3 identity{0.0f, 0.0f, 0.0f};
+		const bool validTime = std::isfinite(a_motionTime);
+		auto* cache = CharacterClipAnimMotionMap::GetSingleton();
+		const bool mayHaveMotion = validTime && a_clipName && cache->HasActiveEntries();
+		const auto graph = mayHaveMotion
 #ifdef AMR_MOTION_DIAGNOSTICS
-		trace.SetPlayer(a_character, hkbCharacter);
-		if (trace.capturing) {
-			trace.cacheHit = animMotionData != nullptr;
-			trace.custom = hasCustomMotionList;
-			trace.translations = animMotionData ? animMotionData->translationList.size() : 0;
-			trace.rotations = animMotionData ? animMotionData->rotationList.size() : 0;
-		}
+			|| trace.capturing
+#endif
+			? GetActiveGraph(a_character) : RE::BShkbAnimationGraphPtr{};
+		const auto* character = graph ? &graph->characterInstance : nullptr;
+#ifdef AMR_MOTION_DIAGNOSTICS
+		trace.SetPlayer(a_character, character);
 #endif
 
-		if (hasCustomMotionList)
-		{
-			float endMotionTime = customTranslationList->back().time;
-
-			float curMotionTime = (a_motionTime > endMotionTime) ? endMotionTime : a_motionTime;
-
-			const auto segCount = customTranslationList->size();
-
-			for (std::size_t segIndex = 1; segIndex <= segCount; segIndex++)
-			{
-				float curSegMotionTime = customTranslationList->at(segIndex - 1).time;
-
-				if (curMotionTime <= curSegMotionTime)
-				{
-					const auto prevSegIndex = segIndex - 1;
-					float segProgress = 1.0f;
-
-					float prevSegMotionTime = prevSegIndex ? customTranslationList->at(prevSegIndex - 1).time : 0.0f;
-
-					float curSegMotionDuration = curSegMotionTime - prevSegMotionTime;
-					if (curSegMotionDuration > std::numeric_limits<float>::epsilon())
-					{
-						segProgress = (curMotionTime - prevSegMotionTime) / curSegMotionDuration;
-					}
-
-					const RE::NiPoint3& curSegTranslation = customTranslationList->at(segIndex - 1).delta;
-
-					const RE::NiPoint3& prevSegTranslation = prevSegIndex ?
-																   customTranslationList->at(prevSegIndex - 1).delta :
-																   RE::NiPoint3{ 0.0f, 0.0f, 0.0f };
-
-					a_translation = (curSegTranslation * segProgress + prevSegTranslation * (1.0f - segProgress));
+		std::optional<MotionSample<RE::NiPoint3>> sample;
+		if (mayHaveMotion && character) {
+			RE::BSSpinLockGuard lockguard(cache->lock);
+			if (const auto* motion = cache->Get(character, ClipName(a_clipName->c_str()))) {
+				sample = SelectMotionSample<RE::NiPoint3>(motion->translationList, a_motionTime, identity);
 #ifdef AMR_MOTION_DIAGNOSTICS
-					trace.output = {a_translation.x, a_translation.y, a_translation.z, 0};
-#endif
-
-					return;
+				if (trace.capturing) {
+					trace.cacheHit = true;
+					trace.custom = sample.has_value();
+					trace.translations = motion->translationList.size();
+					trace.rotations = motion->rotationList.size();
 				}
-			}
-		}
-		else
-		{
-			// The game checks this in the original code, so we do
-			bool hasVanillaMotionList = a_this->translationSegCount > static_cast<std::uint32_t>(a_this->IsTranslationDataAligned());
-
-			if (hasVanillaMotionList)
-			{
-				ProcessTranslationData(&a_this->translationDataPtr, a_motionTime, a_translation);
-#ifdef AMR_MOTION_DIAGNOSTICS
-				trace.output = {a_translation.x, a_translation.y, a_translation.z, 0};
 #endif
-
-				return;
 			}
 		}
 
-		a_translation = RE::NiPoint3{ 0.0f, 0.0f, 0.0f };
+		if (sample) {
+			const auto& [previous, current, progress] = *sample;
+			a_translation = {
+				std::lerp(previous.x, current.x, progress),
+				std::lerp(previous.y, current.y, progress),
+				std::lerp(previous.z, current.z, progress)
+			};
+			if (a_previousTranslation) {
+				amr::physics::NotifyTranslation(a_character, a_translation.z, a_previousTranslation->z, a_weight);
+			}
+		} else if (validTime && a_this && HasNativeMotion(a_this->translationDataPtr, a_this->translationSegCount)) {
+			ProcessTranslationData(a_this, a_motionTime, a_translation);
+		} else {
+			a_translation = identity;
+		}
+
+#ifdef AMR_MOTION_DIAGNOSTICS
+		trace.output = {a_translation.x, a_translation.y, a_translation.z, 0};
+#endif
 	}
 
 	void MotionDataContainer::ProcessRotationData_Hook(RE::MotionDataContainer* a_this, float a_motionTime,
-													   RE::NiQuaternion& a_rotation, const RE::BSFixedString* a_clipName,
-													   RE::Character* a_character)
+		RE::NiQuaternion& a_rotation, const RE::BSFixedString* a_clipName, RE::Character* a_character)
 	{
 #ifdef AMR_MOTION_DIAGNOSTICS
 		amr::diagnostics::Trace trace{amr::diagnostics::Trace::Kind::rotation};
 		trace.SetClip(a_clipName ? a_clipName->c_str() : nullptr);
 		trace.time = a_motionTime;
 #endif
-		auto characterClipAnimMotionMap = CharacterClipAnimMotionMap::GetSingleton();
-		RE::BSSpinLockGuard lockguard(characterClipAnimMotionMap->lock);
-
-		RE::hkbCharacter* hkbCharacter = GethkbCharacter(a_character);
-
-		AnimMotionData* animMotionData = a_clipName ? characterClipAnimMotionMap->Get(hkbCharacter, *a_clipName) : nullptr;
-
-		std::vector<Rotation>* customRotationList = animMotionData ? &animMotionData->rotationList : nullptr;
-
-		bool hasCustomMotionList = customRotationList && !customRotationList->empty();
+		const RE::NiQuaternion identity{1.0f, 0.0f, 0.0f, 0.0f};
+		const bool validTime = std::isfinite(a_motionTime);
+		auto* cache = CharacterClipAnimMotionMap::GetSingleton();
+		const bool mayHaveMotion = validTime && a_clipName && cache->HasActiveEntries();
+		const auto graph = mayHaveMotion
 #ifdef AMR_MOTION_DIAGNOSTICS
-		trace.SetPlayer(a_character, hkbCharacter);
-		if (trace.capturing) {
-			trace.cacheHit = animMotionData != nullptr;
-			trace.custom = hasCustomMotionList;
-			trace.translations = animMotionData ? animMotionData->translationList.size() : 0;
-			trace.rotations = animMotionData ? animMotionData->rotationList.size() : 0;
-		}
+			|| trace.capturing
+#endif
+			? GetActiveGraph(a_character) : RE::BShkbAnimationGraphPtr{};
+		const auto* character = graph ? &graph->characterInstance : nullptr;
+#ifdef AMR_MOTION_DIAGNOSTICS
+		trace.SetPlayer(a_character, character);
 #endif
 
-		if (hasCustomMotionList)
-		{
-			float endMotionTime = customRotationList->back().time;
-
-			float curMotionTime = (a_motionTime > endMotionTime) ? endMotionTime : a_motionTime;
-
-			for (std::size_t segIndex = 1; segIndex <= customRotationList->size(); segIndex++)
-			{
-				float curSegMotionTime = customRotationList->at(segIndex - 1).time;
-
-				if (curMotionTime <= curSegMotionTime)
-				{
-					const auto prevSegIndex = segIndex - 1;
-					float segProgress = 1.0f;
-
-					float prevSegMotionTime = prevSegIndex ? customRotationList->at(prevSegIndex - 1).time : 0.0f;
-
-					float curSegMotionDuration = curSegMotionTime - prevSegMotionTime;
-					if (curSegMotionDuration > std::numeric_limits<float>::epsilon())
-					{
-						segProgress = (curMotionTime - prevSegMotionTime) / curSegMotionDuration;
-					}
-					const RE::NiQuaternion& curSegRotation = customRotationList->at(segIndex - 1).delta;
-					const RE::NiQuaternion& prevSegRotation = prevSegIndex ?
-																	customRotationList->at(prevSegIndex - 1).delta :
-																	RE::NiQuaternion{ 1.0f, 0.0f, 0.0f, 0.0f };
-
-					InterpolateRotation(a_rotation, segProgress, prevSegRotation, curSegRotation);
+		std::optional<MotionSample<RE::NiQuaternion>> sample;
+		if (mayHaveMotion && character) {
+			RE::BSSpinLockGuard lockguard(cache->lock);
+			if (const auto* motion = cache->Get(character, ClipName(a_clipName->c_str()))) {
+				sample = SelectMotionSample<RE::NiQuaternion>(motion->rotationList, a_motionTime, identity);
 #ifdef AMR_MOTION_DIAGNOSTICS
-					trace.output = {a_rotation.w, a_rotation.x, a_rotation.y, a_rotation.z};
-#endif
-
-					return;
+				if (trace.capturing) {
+					trace.cacheHit = true;
+					trace.custom = sample.has_value();
+					trace.translations = motion->translationList.size();
+					trace.rotations = motion->rotationList.size();
 				}
-			}
-		}
-		else
-		{
-			// The game checks this in the original code, so we do
-			bool hasVanillaMotionList = a_this->rotationSegCount > static_cast<std::uint32_t>(a_this->IsRotationDataAligned());
-
-			if (hasVanillaMotionList)
-			{
-				ProcessRotationData(&a_this->rotationDataPtr, a_motionTime, a_rotation);
-#ifdef AMR_MOTION_DIAGNOSTICS
-				trace.output = {a_rotation.w, a_rotation.x, a_rotation.y, a_rotation.z};
 #endif
-
-				return;
 			}
 		}
 
-		a_rotation = RE::NiQuaternion{ 1.0f, 0.0f, 0.0f, 0.0f };
+		if (sample) {
+			InterpolateRotation(a_rotation, sample->progress, sample->previous, sample->current);
+		} else if (validTime && a_this && HasNativeMotion(a_this->rotationDataPtr, a_this->rotationSegCount)) {
+			ProcessRotationData(a_this, a_motionTime, a_rotation);
+		} else {
+			a_rotation = identity;
+		}
+
 #ifdef AMR_MOTION_DIAGNOSTICS
 		trace.output = {a_rotation.w, a_rotation.x, a_rotation.y, a_rotation.z};
 #endif
