@@ -11,6 +11,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Shorten the Windows build path
+        shell: pwsh
+        run: |
+          $short = Join-Path $env:RUNNER_TEMP 'amr'
+          New-Item -ItemType Junction -Path $short -Target $env:GITHUB_WORKSPACE -ErrorAction Stop | Out-Null
+          "AMR_WORK=$short" >> $env:GITHUB_ENV
       - name: Bootstrap pinned vcpkg
         shell: pwsh
         run: |
@@ -25,6 +31,7 @@ jobs:
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
       - name: Build and test
         shell: pwsh
+        working-directory: ${{ env.AMR_WORK }}
         run: |
           ./scripts/Build.ps1
           ctest --test-dir out/release --output-on-failure
