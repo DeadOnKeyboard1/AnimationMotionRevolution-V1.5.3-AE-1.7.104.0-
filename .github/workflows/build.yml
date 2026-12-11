@@ -1,0 +1,38 @@
+name: Windows build
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shorten the Windows build path
+        shell: pwsh
+        run: |
+          $short = Join-Path $env:RUNNER_TEMP 'amr'
+          New-Item -ItemType Junction -Path $short -Target $env:GITHUB_WORKSPACE -ErrorAction Stop | Out-Null
+          "AMR_WORK=$short" >> $env:GITHUB_ENV
+      - name: Bootstrap pinned vcpkg
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'amr-vcpkg'
+          git clone https://github.com/microsoft/vcpkg $root
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+          $config = Get-Content vcpkg-configuration.json -Raw | ConvertFrom-Json
+          git -C $root checkout $config.'default-registry'.baseline
+          if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw 'Bootstrap failed' }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+      - name: Build and test
+        shell: pwsh
+        working-directory: ${{ env.AMR_WORK }}
+        run: |
+          ./scripts/Build.ps1
+          ctest --test-dir out/release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }

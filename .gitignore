@@ -1,0 +1,14 @@
+out/
+build/
+dist/
+.vs/
+*.dll
+*.pdb
+*.lib
+*.obj
+*.exp
+*.zip
+*.log
+*.stamp
+__pycache__/
+CMakeUserPresets.json
