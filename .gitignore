@@ -12,3 +12,5 @@ dist/
 *.stamp
 __pycache__/
 CMakeUserPresets.json
+
+/logs/
